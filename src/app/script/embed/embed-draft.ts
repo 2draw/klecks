@@ -83,19 +83,22 @@ export type TEmbedDraft = {
 export const TILES_FORMAT = 'klecks-tiles-2';
 const TILES_FORMATS_READ = ['klecks-tiles-1', 'klecks-tiles-2'];
 const TILES_HEAD = 'klecks draft: tiles, klecks-tiles-2\n';
-// checkpoints: whichever comes first, in a quiet gap
-export const CHECKPOINT_MS = 30_000;
+// checkpoints: whichever comes first, once the pen allows (penUp)
+export const CHECKPOINT_MS = 5000;
 export const CHECKPOINT_CHANGES = 50; // picture changes (strokes, fills, ...) since the last one
 const ENC_RAW = 0;
 const ENC_DEFLATE = 1;
-const QUIET_MS = 500; // the pen rests this long before a save (not between fast strokes)
+const QUIET_MS = 500; // the pen rests this long before a save (not between fast strokes) ...
+const CAP_MS = 1300; // ... but a save due for this long goes on whenever no stroke is under way
+const PEN_POLL_MS = 15; // looking for that moment: the gaps between fast strokes are 20 to 150 ms
+const WARM_MAX = 8; // slices of hash tiles before a save goes on without the rest (fast, wide strokes)
 const BATCH = 8; // tiles per worker task. Input is checked in between.
 const HASH_BATCH = 8; // .klr hash tiles read back per slice before a checkpoint's seal
 const PIECE_MAX = 1024 * 1024;
 const COMPACT_MIN_BYTES = 4 * 1024 * 1024;
 const COMPACT_PIECES = 4096;
 const THUMB_PX = 256;
-const THUMB_EVERY_MS = 5000;
+const THUMB_EVERY_MS = 30_000; // (a picture is up to a second in the making in Chrome)
 
 // piece index (0 = first after the head), offset, length, width, height, encoding
 type TTileRef = [number, number, number, number, number, number];
@@ -338,7 +341,12 @@ function restoreVideo(video: unknown, pieces: Uint8Array[]): TRecordingRestored 
     }
 }
 
-const ABORTED = new Error('aborted');
+// a promise and what resolves it
+function createSignal(): { promise: Promise<undefined>; resolve: () => void } {
+    let resolve: () => void = () => {};
+    const promise = new Promise<undefined>((r) => (resolve = () => r(undefined)));
+    return { promise, resolve };
+}
 
 export type TEmbedDraftParams = {
     klApp: KlApp;
@@ -363,9 +371,11 @@ export type TDraftInfo = {
 };
 
 /**
- * Saves into the embedder's store once the picture changed and the pen rested. One save at a
- * time. Tiles are deflated in a worker, a few per task, and the save stops if the artist starts
- * drawing (the tiles encoded so far are kept for the next one).
+ * Saves into the embedder's store once the picture changed and the pen rested, or, drawing on
+ * without a rest, between two strokes: nothing of a save runs during a stroke, and no way of
+ * drawing puts it off for longer than CAP_MS and a stroke. One save at a time. Tiles are
+ * deflated in a worker, a few per task; a stroke that begins meanwhile only makes the save wait
+ * for its end. It saves the picture as it was when it began: what came after is the next one's.
  */
 export class EmbedDraft {
     private readonly klApp: KlApp;
@@ -374,7 +384,8 @@ export class EmbedDraft {
     private readonly recording: EmbedRecording | undefined;
     private readonly klr: KlrRecorder | undefined;
     private klrPieces: number[] = []; // pieces holding the sealed chunks saved so far
-    private lastCheckpointMs = performance.now();
+    private lastCheckpointMs = performance.now(); // when the last save took the picture
+    private changedMs = 0; // when the oldest change not saved yet was made
     private busyMs = 0; // main-thread time of the save running
     private busyFrom = 0;
     private readonly info: TDraftInfo = {
@@ -394,6 +405,8 @@ export class EmbedDraft {
     private saving: Promise<void> | undefined;
     private timeout: ReturnType<typeof setTimeout> | undefined;
     private isUrgent: boolean = false; // flushing: no waiting
+    private urgent = createSignal(); // resolves as a flush begins
+    private wake: () => void = () => {}; // ends the pause a save stands in, if any
     private lastThumbMs: number = -Infinity;
 
     // what the store holds
@@ -403,8 +416,25 @@ export class EmbedDraft {
     private compactWanted: boolean = false;
     private readonly encoded = new Map<string, { bytes: Uint8Array; enc: number }>();
 
-    private isBusy(): boolean {
-        return this.klApp.isDrawing() || this.input.waitMs(QUIET_MS) > 0;
+    // ms from now, or as a flush begins: a page going away may run no timer again
+    private pause(ms: number = 0): Promise<void> {
+        return new Promise((resolve) => {
+            this.wake = resolve;
+            setTimeout(resolve, ms);
+        });
+    }
+
+    // resolves once the pen rests, or, for work due since dueMs, between two strokes past CAP_MS
+    private async penUp(dueMs: number): Promise<void> {
+        while (!this.isUrgent) {
+            const isCapped = performance.now() - dueMs >= CAP_MS;
+            // (a stroke that a resting hand draws isn't waited for: it ends when the hand lifts)
+            const isDrawing = this.klApp.isDrawing() && !this.input.isHandOnly();
+            if (!isDrawing && (isCapped || this.input.waitMs(QUIET_MS) <= 0)) {
+                return;
+            }
+            await this.pause(PEN_POLL_MS);
+        }
     }
 
     private onHistoryChange(): void {
@@ -416,6 +446,9 @@ export class EmbedDraft {
             return;
         }
         this.pictureKey = key;
+        if (this.changeSeq === this.savedSeq) {
+            this.changedMs = performance.now();
+        }
         this.changeSeq++;
         this.store.changed();
         if (this.changeSeq - this.savedSeq >= CHECKPOINT_CHANGES && this.timeout !== undefined) {
@@ -426,12 +459,12 @@ export class EmbedDraft {
         this.schedule();
     }
 
-    // ms until a checkpoint is due (0 or less: due)
-    private dueInMs(): number {
+    // when a checkpoint is, or was, due
+    private getDueMs(): number {
         if (this.changeSeq - this.savedSeq >= CHECKPOINT_CHANGES) {
-            return 0;
+            return this.changedMs;
         }
-        return this.lastCheckpointMs + CHECKPOINT_MS - performance.now();
+        return Math.max(this.changedMs, this.lastCheckpointMs + CHECKPOINT_MS);
     }
 
     // awaits p without counting the wait as the save's main-thread time
@@ -456,18 +489,12 @@ export class EmbedDraft {
         ) {
             return;
         }
-        const quietMs = this.klApp.isDrawing() ? QUIET_MS : this.input.waitMs(QUIET_MS);
-        const waitMs = Math.max(quietMs, this.dueInMs());
         this.timeout = setTimeout(
             () => {
                 this.timeout = undefined;
-                if (this.isBusy() || this.dueInMs() > 0) {
-                    this.schedule();
-                } else {
-                    void this.startSave();
-                }
+                void this.startSave();
             },
-            Math.max(0, waitMs),
+            Math.max(0, this.getDueMs() - performance.now()),
         );
     }
 
@@ -479,15 +506,13 @@ export class EmbedDraft {
         return this.saving;
     }
 
-    // lets input through. Throws ABORTED if the artist started drawing.
-    private async giveWay(): Promise<void> {
+    // lets input through, and a stroke that began finish
+    private async giveWay(dueMs: number): Promise<void> {
         if (this.isUrgent) {
             return;
         }
-        await new Promise((resolve) => setTimeout(resolve));
-        if (!this.isUrgent && this.isBusy()) {
-            throw ABORTED;
-        }
+        await this.pause();
+        await this.penUp(dueMs);
     }
 
     private async makeThumb(): Promise<Blob> {
@@ -508,18 +533,17 @@ export class EmbedDraft {
     private async save(): Promise<void> {
         this.busyMs = 0;
         this.busyFrom = performance.now();
+        const dueMs = this.getDueMs();
+        await this.w(this.penUp(dueMs));
         // the recording's seal hashes the changed layer tiles: read them back a few at a time
-        // first, giving way to input (drawing aborts the save; what was read is kept)
-        try {
-            while (this.klr && !this.isUrgent && this.klr.warmHashes(HASH_BATCH) > 0) {
-                await this.w(this.giveWay());
+        // first, giving way to input
+        for (let i = 0; this.klr && !this.isUrgent && i < WARM_MAX; i++) {
+            if (this.klr.warmHashes(HASH_BATCH) === 0) {
+                break;
             }
-        } catch (e) {
-            if (e === ABORTED) {
-                return;
-            }
-            throw e;
+            await this.w(this.giveWay(dueMs));
         }
+        const takenMs = performance.now();
         const seq = this.changeSeq;
         const composed = this.klApp.getKlHistory().getComposed();
         // the recording at the same moment as the picture (sealed: no open chunk in a draft)
@@ -544,7 +568,7 @@ export class EmbedDraft {
         try {
             const todo = [...tiles.values()].filter((tile) => !this.encoded.has(tile.id));
             for (let i = 0; i < todo.length; i += BATCH) {
-                await this.w(this.giveWay());
+                await this.w(this.giveWay(dueMs));
                 // flushing: stored raw, no worker round trip
                 const enc = this.isUrgent || !canDeflate ? ENC_RAW : ENC_DEFLATE;
                 await this.w(Promise.all(
@@ -575,7 +599,7 @@ export class EmbedDraft {
                 const { bytes, enc } = this.encoded.get(tile.id)!;
                 if (size + bytes.length > PIECE_MAX) {
                     closePiece();
-                    await this.w(this.giveWay());
+                    await this.w(this.giveWay(dueMs));
                 }
                 const { width, height } = tile.data;
                 newRefs.set(tile.id, [
@@ -660,15 +684,30 @@ export class EmbedDraft {
             const tailBytes = new TextEncoder().encode(JSON.stringify(tail));
             const withThumb =
                 this.isUrgent || performance.now() - this.lastThumbMs > THUMB_EVERY_MS;
-            const thumb = withThumb ? await this.w(this.makeThumb()) : undefined;
-            await this.w(this.giveWay());
-            await this.w(this.store.save({
+            if (withThumb) {
+                await this.w(this.giveWay(dueMs));
+            }
+            // (a flush that comes meanwhile doesn't wait for it: this save goes without)
+            const thumb = withThumb
+                ? await this.w(
+                      this.isUrgent
+                          ? this.makeThumb()
+                          : Promise.race([this.makeThumb(), this.urgent.promise]),
+                  )
+                : undefined;
+            await this.w(this.giveWay(dueMs));
+            const stored = this.store.save({
                 format: TILES_FORMAT,
                 ...(fresh ? { head: new TextEncoder().encode(TILES_HEAD), fresh: true } : {}),
                 append,
                 tail: tailBytes,
                 ...(thumb ? { thumb } : {}),
-            }));
+            });
+            if (this.changeSeq !== seq) {
+                // drawn on since the picture was taken: that isn't in this save
+                this.store.changed();
+            }
+            await this.w(stored);
 
             if (thumb) {
                 this.lastThumbMs = performance.now();
@@ -686,7 +725,8 @@ export class EmbedDraft {
             this.klrPieces = klrPieces;
             this.hasCopy = true;
             this.savedSeq = seq;
-            this.lastCheckpointMs = performance.now();
+            this.lastCheckpointMs = takenMs;
+            this.changedMs = takenMs; // (what isn't saved came after)
             this.compactWanted = this.shouldCompact(layers);
             const slice = performance.now() - this.busyFrom;
             this.busyMs += slice;
@@ -698,10 +738,9 @@ export class EmbedDraft {
             this.info.tailBytes = tailBytes.length;
             this.info.klrPieces = klrPieces.length;
         } catch (e) {
-            if (e !== ABORTED) {
-                this.failedSeq = seq;
-                console.error('Draft save failed', e);
-            }
+            this.failedSeq = seq;
+            this.lastCheckpointMs = takenMs; // (tried again after the next change, no sooner than any save)
+            console.error('Draft save failed', e);
         }
     }
 
@@ -725,7 +764,8 @@ export class EmbedDraft {
         const savedBytes = this.pieceSizes.reduce((a, b) => a + b, 0);
         return (
             savedBytes > 2 * liveBytes + COMPACT_MIN_BYTES ||
-            this.pieceSizes.length > COMPACT_PIECES
+            // (the recording's pieces stay as they are, a compaction can't join them)
+            this.pieceSizes.length - this.klrPieces.length > COMPACT_PIECES
         );
     }
 
@@ -763,6 +803,8 @@ export class EmbedDraft {
         clearTimeout(this.timeout);
         this.timeout = undefined;
         this.isUrgent = true;
+        this.urgent.resolve();
+        this.wake();
         try {
             // a stroke that just ended is in the history a moment later
             const endMs = performance.now() + 500;
@@ -778,6 +820,7 @@ export class EmbedDraft {
             }
         } finally {
             this.isUrgent = false;
+            this.urgent = createSignal();
             this.schedule();
         }
     }

@@ -39,7 +39,7 @@
             tx.onerror = () => reject(tx.error);
         });
     };
-    window.draftState = { saves: 0, tail: null, pieces: 0, bytes: 0, tailBytes: 0 };
+    window.draftState = { changes: 0, savedChanges: 0, midStroke: 0, falselySaved: 0, saves: 0, tail: null, pieces: 0, bytes: 0, tailBytes: 0 };
     const flushes = [];
     window.flushDraft = () => Promise.all(flushes.map((f) => f()));
     window.clearDraft = () => idb('readwrite', (store) => store.delete('draft'));
@@ -55,16 +55,25 @@
             saved,
             store: {
                 save: async ({ format, append, tail, fresh }) => {
+                    // (a store may count what was changed by now as saved)
+                    const changes = draftState.changes;
+                    if (api.isDrawing()) draftState.midStroke++;
                     const pieces = fresh ? append : [...saved.pieces, ...append];
                     saved = { format, pieces, tail };
                     await idb('readwrite', (store) => store.put(saved, 'draft'));
                     draftState.saves++;
+                    draftState.savedChanges = changes;
+                    // once the save is through: "saved" here, while Klecks has more?
+                    setTimeout(() => {
+                        const d = klecks.embed.draft;
+                        if (d.changeSeq !== d.savedSeq && draftState.changes === draftState.savedChanges) draftState.falselySaved++;
+                    });
                     draftState.tail = JSON.parse(new TextDecoder().decode(tail));
                     draftState.pieces = pieces.length;
                     draftState.bytes = pieces.reduce((a, p) => a + p.length, 0);
                     draftState.tailBytes = tail.length;
                 },
-                changed: () => {},
+                changed: () => { draftState.changes++; },
                 onFlush: (flush) => flushes.push(flush),
                 unreadable: (error) => console.error('draft could not be opened', error),
             },

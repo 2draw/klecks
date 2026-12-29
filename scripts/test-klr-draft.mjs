@@ -185,6 +185,8 @@ for (const name of browsers) {
         // reload right after a checkpoint
         await draw(page, 10, { seed: 5 });
         await page.evaluate(() => { api.klCanvas.floodFill(1, 300, 300, { r: 10, g: 200, b: 90 }, 1, 30, 'current', 0, true); api.undo(); });
+        // (and a stroke: had a save just landed, a fill undone again would be nothing to save)
+        await draw(page, 1, { seed: 6 });
         await page.evaluate(() => flushDraft());
         const h1 = await hashes(page);
         let part1;
@@ -246,6 +248,155 @@ for (const name of browsers) {
         assert.deepEqual(replay.hashes, final, 'replay vs final live');
         return `${auto} checkpoint(s) by itself, ${file.chunks.length} chunks, ${restores} restores, ${replay.hashChecks} hash checks, ${base64.length * 3 / 4 | 0} B .klr`;
     });
+
+    // strokes without a rest, by the real mouse: until `saves` saves landed (at most `max` strokes)
+    const drawOn = async (page, saves, max, gapMs) => {
+        const from = await page.evaluate(() => draftState.saves);
+        for (let i = 0; i < max; i++) {
+            const x = 420 + (i % 30) * 20, y = 180 + (Math.floor(i / 30) % 8) * 60;
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            for (let k = 1; k <= 6; k++) await page.mouse.move(x + k * 2, y + k * 7);
+            await page.mouse.up();
+            await sleep(gapMs);
+            if ((await page.evaluate(() => draftState.saves)) - from >= saves) return i + 1;
+        }
+        return 0;
+    };
+    await test('drawing on without a rest is saved, between the strokes', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        let page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        // short pauses, then almost none
+        const n = [await drawOn(page, 2, 60, 200), await drawOn(page, 2, 200, 40)];
+        assert.ok(n[0], 'nothing saved in 60 strokes with short pauses');
+        assert.ok(n[1], 'nothing saved in 200 fast strokes');
+        const st = await state(page);
+        assert.equal(st.midStroke, 0, 'a save handed over during a stroke');
+        assert.equal(st.falselySaved, 0, 'saved, with strokes the save lacks');
+        // the page dies there: its copy opens, and its recording replays to that picture
+        await page.close({ runBeforeUnload: false });
+        page = await open(context, '?draft');
+        const restored = await hashes(page);
+        const r = await replayFresh(await browser.newContext(), await page.evaluate(() => klrDraftBase64()));
+        assert.deepEqual({ fresh: r.hashesFresh, cached: r.hashes }, { fresh: restored, cached: restored }, 'the recording is of the same moment as the picture');
+        await context.close();
+        return `after ${n[0]} and ${n[1]} strokes, ${st.info.checkpoints} saves`;
+    });
+
+    // the page goes away (its timers never run again) while a save is under way
+    for (const at of ['waiting for the pen to rest', 'making its preview picture']) {
+        await test(`a page going away wakes a save ${at}`, async () => {
+            const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+            let page = await open(context, '?idle');
+            await page.evaluate(() => clearDraft());
+            await page.goto(base + '?draft');
+            await page.evaluate(() => window.ready);
+            await sleep(300);
+            if (at.startsWith('making')) {
+                // the first preview never comes, as in a page put to sleep
+                await page.evaluate(() => {
+                    const toBlob = HTMLCanvasElement.prototype.toBlob;
+                    window.previews = 0;
+                    HTMLCanvasElement.prototype.toBlob = function (done, type, ...rest) {
+                        if (type === 'image/jpeg' && ++window.previews === 1) return;
+                        toBlob.call(this, done, type, ...rest);
+                    };
+                });
+                await draw(page, 3, { seed: 7 });
+                await page.waitForFunction(() => window.previews === 1, null, { timeout: 30000 });
+                await draw(page, 1, { seed: 8 });
+            } else {
+                // a pen that never rests, until a save is due: the save then stands waiting
+                await draw(page, 3, { seed: 7 });
+                await page.evaluate(() => { klecks.embed.draft.input.waitMs = () => 1; });
+            }
+            await page.evaluate(async (standing) => {
+                const d = klecks.embed.draft;
+                const end = performance.now() + 30000;
+                while (standing && !d.saving && performance.now() < end) await sleep1();
+                if (!d.saving) throw new Error('no save under way');
+                // no timer runs from here on, the ones set before included
+                const last = setTimeout(() => {});
+                for (let id = 1; id <= last; id++) clearTimeout(id);
+                window.realTimeout = window.setTimeout;
+                window.setTimeout = () => 0;
+                window.gone = false;
+                flushDraft().then(() => (window.gone = true));
+                function sleep1() { return new Promise((r) => setTimeout(r, 1)); }
+            }, at.startsWith('waiting'));
+            for (let i = 0; i < 100 && !(await page.evaluate(() => window.gone)); i++) await sleep(100);
+            const left = await page.evaluate(() => ({ gone: window.gone, unsaved: klecks.embed.draft.changeSeq - klecks.embed.draft.savedSeq, saves: draftState.saves }));
+            assert.deepEqual({ gone: left.gone, unsaved: left.unsaved }, { gone: true, unsaved: 0 }, 'left unsaved: ' + JSON.stringify(left));
+            await page.evaluate(() => { window.setTimeout = window.realTimeout; });
+            const live = await hashes(page);
+            await page.close({ runBeforeUnload: false });
+            page = await open(context, '?draft');
+            assert.deepEqual(await hashes(page), live, 'it opens as left');
+            await context.close();
+            return `${left.saves} saves`;
+        });
+    }
+
+    // a hand on the canvas the whole time, never still for long, beside a pen: the hand's touch
+    // comes before the pen's first stroke (Klecks then takes it for the one drawing) or after it
+    for (const first of ['pen', 'hand']) {
+        await test(`a hand resting on the canvas for a minute holds up no save (the ${first} first)`, async () => {
+            const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+            const page = await open(context, '?idle');
+            await page.evaluate(() => clearDraft());
+            await page.goto(base + '?draft');
+            await page.evaluate(() => window.ready);
+            await sleep(300);
+            const r = await page.evaluate(async (first) => {
+                const target = document.elementFromPoint(500, 400);
+                const send = (type, id, kind, x, y, buttons) =>
+                    (type === 'pointerdown' ? target : document.documentElement).dispatchEvent(
+                        new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: id, pointerType: kind, isPrimary: id === 5, clientX: x, clientY: y, pageX: x, pageY: y, button: type === 'pointermove' ? -1 : 0, buttons, pressure: buttons ? 0.5 : 0, width: kind === 'touch' ? 60 : 1, height: kind === 'touch' ? 60 : 1 }),
+                    );
+                const penStroke = async (i) => {
+                    const x = 420 + (i % 30) * 14, y = 200 + (Math.floor(i / 30) % 4) * 70;
+                    send('pointermove', 5, 'pen', x, y, 0);
+                    send('pointerdown', 5, 'pen', x, y, 1);
+                    for (let k = 1; k <= 8; k++) { await sleep(16); send('pointermove', 5, 'pen', x + k, y + k * 6, 1); }
+                    send('pointerup', 5, 'pen', x + 8, y + 48, 0);
+                };
+                // (something to save, before the hand)
+                await penStroke(0);
+                if (first === 'hand') await sleep(3500); // the pen is put away for a moment
+                else send('pointerdown', 5, 'pen', 430, 210, 1);
+                let handX = 800;
+                send('pointerdown', 9, 'touch', handX, 620, 1);
+                const shifting = setInterval(() => send('pointermove', 9, 'touch', (handX = handX === 800 ? 803 : 800), 620, 1), 100);
+                if (first === 'pen') send('pointerup', 5, 'pen', 430, 210, 0);
+                else await sleep(400);
+                const from = { saves: draftState.saves, changes: draftState.changes };
+                const t0 = performance.now();
+                let i = 1, handLed = 0, lastSaves = from.saves, strokesWithout = 0, mostWithout = 0;
+                for (; performance.now() - t0 < 60000; i++) {
+                    await penStroke(i);
+                    if (api.isDrawing()) handLed++;
+                    strokesWithout = draftState.saves === lastSaves ? strokesWithout + 1 : 0;
+                    lastSaves = draftState.saves;
+                    mostWithout = Math.max(mostWithout, strokesWithout);
+                    await sleep(350);
+                }
+                const unsaved = klecks.embed.draft.changeSeq - klecks.embed.draft.savedSeq;
+                clearInterval(shifting);
+                send('pointerup', 9, 'touch', handX, 620, 0);
+                return { strokes: i - 1, saves: draftState.saves - from.saves, before: from, changes: draftState.changes - from.changes, handLed, mostWithout, unsaved, falselySaved: draftState.falselySaved, all: draftState.saves };
+            }, first);
+            assert.ok(r.all >= 1, 'nothing saved: ' + JSON.stringify(r));
+            // (the pen's strokes reach the picture only where the hand's touch isn't the one drawing)
+            if (r.changes > 1) assert.ok(r.saves >= 5, 'saves held up by the hand: ' + JSON.stringify(r));
+            assert.equal(r.falselySaved, 0);
+            await context.close();
+            return JSON.stringify(r);
+        });
+    }
 
     await test('klecks-tiles-1 fixtures open as drawn and save on as tiles-2', async () => {
         if (!FIXTURES) throw new Error('no fixtures (KLR_FIXTURES)');

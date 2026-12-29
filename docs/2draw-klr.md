@@ -161,13 +161,20 @@ on retina); transforms, overlays and the pointer stay in CSS pixels.
 `embed/embed-draft.ts`. tiles-1 (still read, forever) plus, under `'klr'`, `TTail.klr` (v 2): the
 HEAD (base64), the sealed chunks as pieces of their own (one each, an OPS chunk with its TILES
 chunk if any; append-only, carried forward by compaction), and the clock, seed and id counters.
-Saves are checkpoints: in a quiet gap (500 ms without input, not drawing), every `CHECKPOINT_MS`
-(30 s) or `CHECKPOINT_CHANGES` (50 picture changes), whichever comes first, and on flush. Only
-tiles new since the last checkpoint are appended. Every checkpoint seals the recording's open
-chunk first (`getDraftState`), so a draft holds no open chunk: the tail carries no `.klr` bytes
-but the HEAD. The tiles and the recording are taken at the same moment. (A tail of v 1, from the
-interim coding with an open chunk in it, existed only in tests: its recording is dropped and a new
-one starts, as for tiles-1.)
+Saves are checkpoints: every `CHECKPOINT_MS` (5 s) or `CHECKPOINT_CHANGES` (50 picture changes),
+whichever comes first, and on flush. One waits for a quiet gap (500 ms without input, not drawing),
+but not past `CAP_MS` (1.3 s): then it goes on between two strokes, however short the gap, and a
+stroke that begins meanwhile only makes it wait for that stroke's end (it was dropped before, every
+30 s at most, so drawing on with short pauses saved nothing). It holds the picture as it was when it
+began; what came after is told to the store (`changed()`) as not saved. A flush wakes a save that
+waits, for the pen or for its preview picture (every 30 s at most): a page going away may run no
+timer again. The hand that holds the pen
+is no input and no stroke (`EmbedInput`): a touch beside a pen in use, until it lifts, also when it
+landed first and Klecks draws with it. Only tiles new since the last checkpoint are appended. Every
+checkpoint seals the recording's open chunk first (`getDraftState`), so a draft holds no open chunk:
+the tail carries no `.klr` bytes but the HEAD. The tiles and the recording are taken at the same
+moment. (A tail of v 1, from the interim coding with an open chunk in it, existed only in tests: its
+recording is dropped and a new one starts, as for tiles-1.)
 
 A reload opens the draft from its tiles (never by replay) with a fresh undo history. The recorder
 continues the same recording: the draft's chunks stay as they are and the next chunk starts on a
