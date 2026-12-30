@@ -430,6 +430,15 @@ export class PinchZoomer {
         return null;
     }
 
+    /** Forgets the pointers and events so far: nothing of them comes out. A pinch ends. */
+    drop(): void {
+        this.fail(true);
+        this.pointersDownIdArr.length = 0;
+        if (this.pincherArr.length > 0) {
+            this.endPinch();
+        }
+    }
+
     setChainOut(func: (e: TPointerEvent) => void): void {
         this.chainOut = func;
     }

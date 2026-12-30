@@ -53,6 +53,9 @@ export type TEaselParams<GToolId extends string> = {
     onBeforeRender?: () => void;
     onUndo?: () => void; // gesture triggers undo
     onRedo?: () => void; // gesture triggers redo
+    // takes back what the hand drew just before the pen landed (EaselPointerPreprocessor)
+    getChangeCount?: () => number;
+    onTakeBack?: () => void;
     onResetSelection: () => void; // via selection indicator
 };
 
@@ -365,6 +368,8 @@ export class Easel<GToolId extends string> {
         this.pointerPreprocessor = new EaselPointerPreprocessor({
             onUndo: this.onUndo,
             onRedo: this.onRedo,
+            getChangeCount: p.getChangeCount,
+            onTakeBack: p.onTakeBack,
             onPinch: (event) => {
                 if (event.type === 'move') {
                     const transform = this.viewport.getTransform();
@@ -498,7 +503,8 @@ export class Easel<GToolId extends string> {
             },
             useDirtyWheel: true,
             isWheelPassive: false,
-            maxPointers: 3, // 3 fingers needed for redo gesture
+            // the pen is heard however many places of the hand touch (the preprocessor takes 3 touches)
+            maxPointers: 12,
         });
 
         this.windowPointerListener = (e: PointerEvent) => {

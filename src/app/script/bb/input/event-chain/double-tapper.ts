@@ -355,6 +355,13 @@ export class DoubleTapper {
         return null;
     }
 
+    /** Forgets the pointers and events so far: nothing of them comes out, nor a double tap. */
+    drop(): void {
+        this.eventQueueArr = [];
+        this.gestureFailed();
+        this.pointersDownIdArr = [];
+    }
+
     setChainOut(func: TChainOutFunc): void {
         this.chainOut = func;
     }

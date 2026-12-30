@@ -458,7 +458,7 @@ for (const name of browsers) {
     }
 
     // a hand on the canvas the whole time, never still for long, beside a pen: the hand's touch
-    // comes before the pen's first stroke (Klecks then takes it for the one drawing) or after it
+    // comes before the pen's first stroke or after it; every pen stroke is drawn
     for (const first of ['pen', 'hand']) {
         await test(`a hand resting on the canvas for a minute holds up no save (the ${first} first)`, async () => {
             const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -489,7 +489,7 @@ for (const name of browsers) {
                 const shifting = setInterval(() => send('pointermove', 9, 'touch', (handX = handX === 800 ? 803 : 800), 620, 1), 100);
                 if (first === 'pen') send('pointerup', 5, 'pen', 430, 210, 0);
                 else await sleep(400);
-                const from = { saves: draftState.saves, changes: draftState.changes };
+                const from = { saves: draftState.saves, changes: klecks.embed.draft.changeSeq };
                 const t0 = performance.now();
                 let i = 1, handLed = 0, lastSaves = from.saves, strokesWithout = 0, mostWithout = 0;
                 for (; performance.now() - t0 < 60000; i++) {
@@ -503,16 +503,102 @@ for (const name of browsers) {
                 const unsaved = klecks.embed.draft.changeSeq - klecks.embed.draft.savedSeq;
                 clearInterval(shifting);
                 send('pointerup', 9, 'touch', handX, 620, 0);
-                return { strokes: i - 1, saves: draftState.saves - from.saves, before: from, changes: draftState.changes - from.changes, handLed, mostWithout, unsaved, falselySaved: draftState.falselySaved, all: draftState.saves };
+                return { strokes: i - 1, saves: draftState.saves - from.saves, before: from, changes: klecks.embed.draft.changeSeq - from.changes, handLed, mostWithout, unsaved, falselySaved: draftState.falselySaved, all: draftState.saves };
             }, first);
             assert.ok(r.all >= 1, 'nothing saved: ' + JSON.stringify(r));
-            // (the pen's strokes reach the picture only where the hand's touch isn't the one drawing)
-            if (r.changes > 1) assert.ok(r.saves >= 5, 'saves held up by the hand: ' + JSON.stringify(r));
+            assert.ok(r.changes >= r.strokes, 'strokes of the pen not drawn: ' + JSON.stringify(r));
+            assert.ok(r.saves >= 5, 'saves held up by the hand: ' + JSON.stringify(r));
             assert.equal(r.falselySaved, 0);
             await context.close();
             return JSON.stringify(r);
         });
     }
+
+    // the hand that lands before the pen
+    await test('a pen that lands takes over from the hand, and what the hand just drew goes', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        const r = await page.evaluate(async () => {
+            const target = document.elementFromPoint(500, 400);
+            const send = (type, id, kind, x, y, buttons) =>
+                (type === 'pointerdown' ? target : document.documentElement).dispatchEvent(
+                    new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: id, pointerType: kind, isPrimary: id === 5, clientX: x, clientY: y, pageX: x, pageY: y, button: type === 'pointermove' ? -1 : 0, buttons, pressure: buttons ? 0.5 : 0 }),
+                );
+            const draw = async (id, kind, x, y, up = true, n = 8) => {
+                send('pointerdown', id, kind, x, y, 1);
+                for (let k = 1; k <= n; k++) { await sleep(16); send('pointermove', id, kind, x + k * 3, y + k * 5, 1); }
+                if (up) send('pointerup', id, kind, x + n * 3, y + n * 5, 0);
+            };
+            const history = () => klecks.embed.klApp.getKlHistory().getEntries().length;
+            const same = (a, b) => a.join() === b.join();
+            const zoom = () => JSON.stringify(klecks.embed.klApp.easel.targetTransform);
+            const out = {};
+            // the picture with a pen stroke alone, to compare
+            await draw(5, 'pen', 700, 300);
+            await sleep(50);
+            const alone = liveHashes();
+            api.undo();
+            await sleep(50);
+            const blank = liveHashes(), entries = history(), view = zoom();
+
+            // the hand is drawing when the pen lands
+            await draw(9, 'touch', 450, 300, false, 25);
+            out.handDrew = api.isDrawing();
+            await draw(5, 'pen', 700, 300);
+            await sleep(50);
+            out.penOnly = same(liveHashes(), alone);
+            // the hand still down, and moving: it draws nothing more
+            for (let k = 0; k < 10; k++) { await sleep(16); send('pointermove', 9, 'touch', 500 + k * 5, 400, 1); }
+            send('pointerup', 9, 'touch', 550, 400, 0);
+            await sleep(700);
+            out.stillPenOnly = same(liveHashes(), alone);
+            api.undo();
+            await sleep(50);
+            out.oneUndo = same(liveHashes(), blank) && history() === entries;
+
+            // three places of the hand at once, just before the pen, lifted quickly: no tap, no pinch
+            for (const [id, x] of [[11, 450], [12, 520], [13, 590]]) send('pointerdown', id, 'touch', x, 450, 1);
+            await sleep(40);
+            await draw(5, 'pen', 700, 300);
+            for (const [id, x] of [[11, 450], [12, 520], [13, 590]]) send('pointerup', id, 'touch', x, 450, 0);
+            await sleep(700);
+            out.afterThree = same(liveHashes(), alone);
+            out.viewKept = zoom() === view;
+
+            // a finger that drew for longer than a second keeps its stroke
+            await draw(14, 'touch', 450, 200, false, 90);
+            const before = history();
+            await draw(5, 'pen', 800, 300);
+            send('pointerup', 14, 'touch', 720, 650, 0);
+            await sleep(50);
+            out.longKept = history() - before;
+
+            // and fingers draw and undo again with the pen gone
+            const now = history();
+            await sleep(500);
+            await draw(15, 'touch', 450, 500);
+            await sleep(700);
+            out.fingerDraws = history() - now;
+            for (const [id, x] of [[16, 450], [17, 520]]) send('pointerdown', id, 'touch', x, 450, 1);
+            await sleep(60);
+            for (const [id, x] of [[16, 450], [17, 520]]) send('pointerup', id, 'touch', x, 450, 0);
+            await sleep(100);
+            out.tapUndoes = now + out.fingerDraws - history();
+            return out;
+        });
+        assert.deepEqual(r, { handDrew: true, penOnly: true, stillPenOnly: true, oneUndo: true, afterThree: true, viewKept: true, longKept: 2, fingerDraws: 1, tapUndoes: 1 });
+        await page.evaluate(() => flushDraft());
+        const final = await hashes(page);
+        const base64 = await page.evaluate(() => klrBase64());
+        await context.close();
+        const replay = await replayFresh(await browser.newContext(), base64);
+        assert.equal(replay.error, undefined);
+        assert.deepEqual(replay.hashes, final, 'replay vs final live');
+    });
 
     await test('klecks-tiles-1 fixtures open as drawn and save on as tiles-2', async () => {
         if (!FIXTURES) throw new Error('no fixtures (KLR_FIXTURES)');

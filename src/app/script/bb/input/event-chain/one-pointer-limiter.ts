@@ -45,6 +45,12 @@ export class OnePointerLimiter {
         }
     }
 
+    /** Forgets the pointers so far: the next one down is let through. */
+    drop(): void {
+        this.downPointerId = null;
+        this.ignorePointerIdArr.length = 0;
+    }
+
     setChainOut(func: TChainOutFunc): void {
         this.chainOut = func;
     }

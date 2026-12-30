@@ -283,6 +283,15 @@ export class NFingerTapper {
         return null;
     }
 
+    /** Forgets the pointers and events so far: nothing of them comes out, nor a tap. */
+    drop(): void {
+        this.timeoutObj.firstLastDownTimeout && clearTimeout(this.timeoutObj.firstLastDownTimeout);
+        this.timeoutObj.tapTimeout && clearTimeout(this.timeoutObj.tapTimeout);
+        this.eventQueueArr = [];
+        this.fingerArr = [];
+        this.pointersDownIdArr.length = 0;
+    }
+
     setChainOut(func: (e: TPointerEvent) => void): void {
         this.chainOut = func;
     }

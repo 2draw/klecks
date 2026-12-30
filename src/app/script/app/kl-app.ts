@@ -832,6 +832,8 @@ export class KlApp {
                     isFirstTransform = false;
                 }
             },
+            getChangeCount: () => this.klHistory.getChangeCount(),
+            onTakeBack: () => undo(),
             onUndo: () => {
                 undo(true);
             },

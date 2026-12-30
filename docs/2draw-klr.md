@@ -175,7 +175,8 @@ began; what came after is told to the store (`changed()`) as not saved. A flush 
 waits, for the pen or for its preview picture (every 30 s at most): a page going away may run no
 timer again. The hand that holds the pen
 is no input and no stroke (`EmbedInput`): a touch beside a pen in use, until it lifts, also when it
-landed first and Klecks draws with it. Only tiles new since the last checkpoint are appended. Every
+landed first. Nor does it draw (`EaselPointerPreprocessor`): a pen that lands takes over from the
+touches there are, and takes back a stroke of theirs begun less than a second before. Only tiles new since the last checkpoint are appended. Every
 checkpoint seals the recording's open chunk first (`getDraftState`), so a draft holds no open chunk:
 the tail carries no `.klr` bytes but the HEAD. The tiles and the recording are taken at the same
 moment. (A tail of v 1, from the interim coding with an open chunk in it, existed only in tests: its
