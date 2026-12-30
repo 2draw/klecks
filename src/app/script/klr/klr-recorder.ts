@@ -64,14 +64,14 @@ export type TKlrChunks = {
 // chunks only (getDraftState seals first)
 export type TKlrDraftState = {
     head: Uint8Array; // magic + HEAD chunk
-    sealed: Uint8Array[]; // OPS chunks, framed
+    sealed: Uint8Array[]; // OPS chunks, framed (one each, or several joined: getDraftState)
     elapsedMs: number; // since the recording started
     seed: number;
     id: number;
 };
 
 export type TKlrInfo = {
-    chunks: number; // sealed
+    chunks: number; // sealed (several joined for a draft count as one)
     ops: number;
     strokes: number;
     samples: number;
@@ -332,7 +332,7 @@ export class KlrRecorder implements TKlrHookTarget {
         const klCanvas = p.api.klCanvas;
         if (p.restored) {
             this.head = p.restored.head;
-            this.sealed.push(...p.restored.sealed);
+            p.restored.sealed.forEach((bytes) => this.sealed.push(bytes));
             this.t0 = performance.now() - p.restored.elapsedMs;
             this.seed = p.restored.seed;
             this.id = p.restored.id;
@@ -554,9 +554,46 @@ export class KlrRecorder implements TKlrHookTarget {
         return out;
     }
 
-    /** For a draft: seals, then everything sealed, and how to continue. */
-    getDraftState(): TKlrDraftState {
+    private joinSealed(max: number): void {
+        const joined: Uint8Array[] = [];
+        let run: Uint8Array[] = [];
+        let size = 0;
+        const close = () => {
+            if (run.length === 1) {
+                joined.push(run[0]);
+            } else if (run.length) {
+                const bytes = new Uint8Array(size);
+                let at = 0;
+                for (const chunk of run) {
+                    bytes.set(chunk, at);
+                    at += chunk.length;
+                }
+                joined.push(bytes);
+            }
+            run = [];
+            size = 0;
+        };
+        for (const chunk of this.sealed) {
+            if (size + chunk.length > max) {
+                close();
+            }
+            run.push(chunk);
+            size += chunk.length;
+        }
+        close();
+        this.sealed.length = 0;
+        joined.forEach((bytes) => this.sealed.push(bytes));
+    }
+
+    /**
+     * For a draft: seals, then everything sealed, and how to continue. With joinMax, neighboring
+     * chunks are joined first, up to that many bytes (the recording's bytes stay the same).
+     */
+    getDraftState(joinMax: number = 0): TKlrDraftState {
         this.seal();
+        if (joinMax > 0) {
+            this.joinSealed(joinMax);
+        }
         return {
             head: this.head,
             sealed: this.sealed.slice(),

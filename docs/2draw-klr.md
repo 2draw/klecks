@@ -159,10 +159,13 @@ on retina); transforms, overlays and the pointer stay in CSS pixels.
 ## Drafts: `klecks-tiles-2`
 
 `embed/embed-draft.ts`. tiles-1 (still read, forever) plus, under `'klr'`, `TTail.klr` (v 2): the
-HEAD (base64), the sealed chunks as pieces of their own (one each, an OPS chunk with its TILES
-chunk if any; append-only, carried forward by compaction), and the clock, seed and id counters.
-Saves are checkpoints: once the pen has rested for `REST_MS` (1 s) with something unsaved (until the
-recording has `REST_KLR_PIECES`, 8000, those the draft was opened with included), or, drawing
+HEAD (base64), the sealed chunks as pieces of their own, and the clock, seed and id counters.
+A save appends one piece (an OPS chunk with its TILES chunk if any). An embedder may take only so many
+pieces, so after 4096 of recording (`COMPACT_PIECES`, those the draft was opened with included) the
+next save is a compaction, and every compaction joins the chunks: whole, byte for byte and in order,
+into pieces of at most 1 MiB. A reader only ever puts the pieces together in their order, so one from
+before this reads a joined draft too.
+Saves are checkpoints: once the pen has rested for `REST_MS` (1 s) with something unsaved, or, drawing
 on, every `CHECKPOINT_MS` (5 s) or `CHECKPOINT_CHANGES` (50 picture changes), whichever comes first,
 and on flush. One that is due waits for a quiet gap (500 ms without input, not drawing),
 but not past `CAP_MS` (1.3 s): then it goes on between two strokes, however short the gap, and a

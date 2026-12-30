@@ -321,7 +321,52 @@ for (const name of browsers) {
         return `${took.join(', ')} ms after the last stroke, ${pieces.join(', ')} pieces`;
     });
 
-    await test('a recording of 8000 pieces, those the draft came with included: no more saves at a rest', async () => {
+    await test('a recording in many pieces: a compaction joins them, and it replays exactly', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        for (let i = 0; i < 6; i++) {
+            await draw(page, 2, { seed: 20 + i });
+            await page.evaluate(() => flushDraft());
+        }
+        const many = await state(page);
+        assert.ok(many.klrPieces >= 6, `a piece a save: ${many.klrPieces}`);
+        const before = Buffer.from(await page.evaluate(() => klrDraftBase64()), 'base64');
+        // the next save is a compaction, with one more stroke
+        await page.evaluate(() => { klecks.embed.draft.compactWanted = true; });
+        await draw(page, 1, { seed: 30 });
+        await page.evaluate(() => flushDraft());
+        const one = await state(page);
+        assert.equal(one.klrPieces, 1, 'joined');
+        const joined = Buffer.from(await page.evaluate(() => klrDraftBase64()), 'base64');
+        assert.ok(joined.length > before.length && joined.subarray(0, before.length).equals(before), 'byte for byte what it was, then the new stroke');
+        // it goes on, a piece a save, here and after a reload
+        await draw(page, 2, { seed: 31 });
+        await page.evaluate(() => flushDraft());
+        assert.equal((await state(page)).klrPieces, 2);
+        const saved = await hashes(page);
+        await reload(page);
+        assert.deepEqual(await hashes(page), saved, 'it opens as saved');
+        await draw(page, 2, { seed: 32 });
+        await page.evaluate(() => flushDraft());
+        assert.equal((await state(page)).klrPieces, 3);
+        const final = await hashes(page);
+        const base64 = await page.evaluate(() => klrBase64());
+        await context.close();
+        const file = parseKlr(new Uint8Array(Buffer.from(base64, 'base64')));
+        assert.equal(file.error, undefined);
+        assert.equal(file.chunks.filter((c) => c.restore).length, 1);
+        const replay = await replayFresh(await browser.newContext(), base64);
+        assert.equal(replay.error, undefined);
+        assert.deepEqual(replay.hashMismatches, []);
+        assert.deepEqual(replay.hashes, final, 'replay vs final live');
+        return `${many.klrPieces} pieces to 1, ${file.chunks.length} chunks, ${replay.hashChecks} hash checks`;
+    });
+
+    await test('4096 pieces of recording, those the draft came with included: the next save joins them', async () => {
         const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         let page = await open(context, '?idle');
         await page.evaluate(() => clearDraft());
@@ -332,11 +377,11 @@ for (const name of browsers) {
         const saved = (n) => page.waitForFunction((n) => klecks.embed.draft.savedSeq === n, n, { timeout: 20000, polling: 20 });
         await drawOn(page, Infinity, 1, 0);
         await saved(1);
-        // the same draft, one piece short of the limit (its one chunk, listed 7999 times)
+        // the same draft with its one chunk listed 4095 times
         const draft = await page.evaluate(() => exportDraft());
         const tail = JSON.parse(Buffer.from(draft.tail, 'base64').toString());
         assert.equal(tail.klr.pieces.length, 1);
-        tail.klr.pieces = Array(7999).fill(tail.klr.pieces[0]);
+        tail.klr.pieces = Array(4095).fill(tail.klr.pieces[0]);
         await page.close({ runBeforeUnload: false });
         page = await open(context, '?idle');
         await page.evaluate((d) => importDraft(d), { ...draft, tail: Buffer.from(JSON.stringify(tail)).toString('base64') });
@@ -344,18 +389,16 @@ for (const name of browsers) {
         await page.evaluate(() => window.ready);
         await sleep(300);
         const took = [], pieces = [];
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 4; i++) {
             await drawOn(page, Infinity, 1, 0);
             const from = Date.now();
             await saved(i + 1);
             took.push(Date.now() - from);
             pieces.push(await page.evaluate(() => klecks.getDraftInfo().klrPieces));
         }
-        assert.deepEqual(pieces, [8000, 8001, 8002]);
-        const note = `${took.join(', ')} ms after the last stroke`;
-        assert.ok(took[0] < 3000, `under the limit, a rest saves: ${note}`);
-        assert.ok(took[1] > 3000 && took[2] > 3000, `from the limit on, 5 s after the last save: ${note}`);
-        assert.ok(Math.max(...took) < 8000, note);
+        const note = `pieces ${pieces.join(', ')}; ${took.join(', ')} ms after the last stroke`;
+        assert.deepEqual(pieces, [4096, 4097, 1, 2], note);
+        assert.ok(Math.max(...took) < 3000, `each at a rest: ${note}`);
         await context.close();
         return note;
     });

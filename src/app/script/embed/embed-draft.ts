@@ -43,9 +43,10 @@ import {
  *
  * Format 'klecks-tiles-2' (written since the .klr recording; tiles-1 is still read, forever):
  * tiles-1 plus, with recording: 'klr' (klr/klr-recorder.ts), TTail.klr: the recording's HEAD and
- * its sealed chunks as pieces of their own (one each, an OPS chunk with its TILES chunk if any).
- * Saves are checkpoints: once the pen has rested for REST_MS (not in a recording of
- * REST_KLR_PIECES), or, drawing on, in a quiet gap
+ * its sealed chunks, framed, in pieces of their own: one an ordinary save (an OPS chunk with its
+ * TILES chunk if any), any number of them, byte for byte and in order, once a fresh save joined
+ * them. After COMPACT_PIECES pieces of recording, the next save is a fresh one.
+ * Saves are checkpoints: once the pen has rested for REST_MS, or, drawing on, in a quiet gap
  * every CHECKPOINT_MS or CHECKPOINT_CHANGES picture changes, whichever comes first, and on
  * flush. Every checkpoint seals the recording's open chunk, so a draft holds no open chunk. The
  * tiles and the recording in a save are taken at the same moment, so a restored draft and its
@@ -87,9 +88,6 @@ const TILES_FORMATS_READ = ['klecks-tiles-1', 'klecks-tiles-2'];
 const TILES_HEAD = 'klecks draft: tiles, klecks-tiles-2\n';
 // checkpoints: whichever comes first, once the pen allows (penUp)
 const REST_MS = 1000; // no input and no change for this long
-// a recording of this many pieces (a save adds one, and none ever goes) is saved at a rest no
-// more, only by the two below: an embedder's storage may take only so many
-const REST_KLR_PIECES = 8000;
 export const CHECKPOINT_MS = 5000;
 export const CHECKPOINT_CHANGES = 50; // picture changes (strokes, fills, ...) since the last one
 const ENC_RAW = 0;
@@ -102,7 +100,7 @@ const BATCH = 8; // tiles per worker task. Input is checked in between.
 const HASH_BATCH = 8; // .klr hash tiles read back per slice before a checkpoint's seal
 const PIECE_MAX = 1024 * 1024;
 const COMPACT_MIN_BYTES = 4 * 1024 * 1024;
-const COMPACT_PIECES = 4096;
+const COMPACT_PIECES = 4096; // of tiles, or of the recording: an embedder may take only so many
 const THUMB_PX = 256;
 const THUMB_EVERY_MS = 30_000; // (a picture is up to a second in the making in Chrome)
 
@@ -489,8 +487,7 @@ export class EmbedDraft {
     // ms until a save should start, as far as can be told now
     private getWaitMs(): number {
         const dueMs = this.getDueMs() - performance.now();
-        // (klrPieces: those the draft was opened with, too)
-        return this.klrPieces.length < REST_KLR_PIECES ? Math.min(dueMs, this.getRestMs()) : dueMs;
+        return Math.min(dueMs, this.getRestMs());
     }
 
     // awaits p without counting the wait as the save's main-thread time
@@ -578,9 +575,11 @@ export class EmbedDraft {
         const seq = this.changeSeq;
         const composed = this.klApp.getKlHistory().getComposed();
         // the recording at the same moment as the picture (sealed: no open chunk in a draft)
-        const klrState = this.klr?.getDraftState();
-        const layers = getLayers(composed);
+        // (a fresh save that fails is tried again as a fresh one: the pieces saved before and the
+        // joined chunks never mix)
         const fresh = !this.hasCopy || this.compactWanted;
+        const klrState = this.klr?.getDraftState(fresh ? PIECE_MAX : 0);
+        const layers = getLayers(composed);
         const known = fresh ? new Map<string, TTileRef>() : this.refs;
         const tiles = new Map<string, TImageDataTile>(); // to save, in order
         for (const layer of layers) {
@@ -673,7 +672,7 @@ export class EmbedDraft {
                 }
             }
 
-            // the recording: sealed chunks not saved yet (all of them when fresh), a piece each
+            // the recording: sealed chunks not saved yet (all of them, joined, when fresh), a piece each
             let klr: TKlrTail | undefined;
             const klrPieces = fresh ? [] : this.klrPieces.slice();
             if (klrState) {
@@ -795,8 +794,9 @@ export class EmbedDraft {
         const savedBytes = this.pieceSizes.reduce((a, b) => a + b, 0);
         return (
             savedBytes > 2 * liveBytes + COMPACT_MIN_BYTES ||
-            // (the recording's pieces stay as they are, a compaction can't join them)
-            this.pieceSizes.length - this.klrPieces.length > COMPACT_PIECES
+            this.pieceSizes.length - this.klrPieces.length > COMPACT_PIECES ||
+            // (joined by the fresh save: a few, however long the recording)
+            this.klrPieces.length > COMPACT_PIECES
         );
     }
 
