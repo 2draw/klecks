@@ -71,6 +71,12 @@ export class Easel<GToolId extends string> {
     private readonly selectionIndicatorEl: HTMLElement;
     private readonly viewport: ProjectViewport;
     private readonly pointerPreprocessor: EaselPointerPreprocessor;
+    private readonly onAway = (): void => this.pointerPreprocessor.onAway();
+    private readonly onVisibilityChange = (): void => {
+        if (document.visibilityState === 'hidden') {
+            this.onAway();
+        }
+    };
     private readonly pointerListener: PointerListener;
     private readonly windowPointerListener: (e: PointerEvent) => void;
     private readonly keyListener: KeyListener;
@@ -516,6 +522,9 @@ export class Easel<GToolId extends string> {
             }
         };
         window.addEventListener('pointerdown', this.windowPointerListener);
+        window.addEventListener('blur', this.onAway);
+        window.addEventListener('pagehide', this.onAway);
+        document.addEventListener('visibilitychange', this.onVisibilityChange);
 
         this.keyListener = new KeyListener({
             onDown: (keyStr, e, comboStr, isRepeat) => {
@@ -932,5 +941,8 @@ export class Easel<GToolId extends string> {
         this.animationFrameId !== undefined && cancelAnimationFrame(this.animationFrameId);
         this.selectionRenderer.destroy();
         window.removeEventListener('pointerdown', this.windowPointerListener);
+        window.removeEventListener('blur', this.onAway);
+        window.removeEventListener('pagehide', this.onAway);
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
     }
 }

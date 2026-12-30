@@ -366,6 +366,72 @@ for (const name of browsers) {
         return `${many.klrPieces} pieces to 1, ${file.chunks.length} chunks, ${replay.hashChecks} hash checks`;
     });
 
+    await test('a joining save that fails: the draft stays as it was, and the next save has it all', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        for (let i = 0; i < 4; i++) {
+            await draw(page, 2, { seed: 40 + i });
+            await page.evaluate(() => flushDraft());
+        }
+        const saved = await hashes(page);
+        const stored = await page.evaluate(() => exportDraft());
+        const before = Buffer.from(await page.evaluate(() => klrDraftBase64()), 'base64');
+        const pieces = (await state(page)).klrPieces;
+        assert.ok(pieces >= 4, `a piece a save: ${pieces}`);
+        // the store refuses the compaction, twice
+        await page.evaluate(() => {
+            const store = klecks.embed.draft.store, save = store.save;
+            window.asked = [];
+            window.refuse = true;
+            store.save = (s) => {
+                window.asked.push(!!s.fresh);
+                return window.refuse ? Promise.reject(new Error('test: refused')) : save(s);
+            };
+            klecks.embed.draft.compactWanted = true;
+        });
+        for (let i = 0; i < 2; i++) {
+            await draw(page, 2, { seed: 50 + i });
+            await page.evaluate(() => flushDraft());
+        }
+        assert.deepEqual(await page.evaluate(() => exportDraft()), stored, 'the stored draft is as it was');
+        const unsaved = () => page.evaluate(() => klecks.embed.draft.changeSeq - klecks.embed.draft.savedSeq);
+        assert.ok((await unsaved()) > 0, 'what was refused still counts as unsaved');
+        {
+            // what a reload now would open
+            const other = await open(context, '?draft');
+            assert.deepEqual(await hashes(other), saved, 'the draft from before opens');
+            await other.close({ runBeforeUnload: false });
+        }
+        await page.evaluate(() => { window.refuse = false; });
+        await draw(page, 2, { seed: 60 });
+        await page.evaluate(() => flushDraft());
+        const asked = await page.evaluate(() => window.asked);
+        assert.ok(asked.length >= 3 && asked.every((fresh) => fresh), `every try starts over: ${asked}`);
+        assert.equal(await unsaved(), 0);
+        assert.equal((await state(page)).klrPieces, 1, 'joined');
+        const joined = Buffer.from(await page.evaluate(() => klrDraftBase64()), 'base64');
+        assert.ok(joined.length > before.length && joined.subarray(0, before.length).equals(before), 'byte for byte what it was, then the new strokes');
+        // and an ordinary save after it
+        await draw(page, 2, { seed: 61 });
+        await page.evaluate(() => flushDraft());
+        assert.equal((await state(page)).klrPieces, 2);
+        assert.equal((await page.evaluate(() => window.asked)).at(-1), false);
+        const final = await hashes(page);
+        const base64 = await page.evaluate(() => klrDraftBase64());
+        await reload(page);
+        assert.deepEqual(await hashes(page), final, 'it opens as saved');
+        await context.close();
+        const replay = await replayFresh(await browser.newContext(), base64);
+        assert.equal(replay.error, undefined);
+        assert.deepEqual(replay.hashMismatches, []);
+        assert.deepEqual(replay.hashes, final, 'the whole recording is in the draft');
+        return `${pieces} pieces, refused ${asked.length - 1} times, then 1`;
+    });
+
     await test('4096 pieces of recording, those the draft came with included: the next save joins them', async () => {
         const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         let page = await open(context, '?idle');
@@ -598,6 +664,77 @@ for (const name of browsers) {
         const replay = await replayFresh(await browser.newContext(), base64);
         assert.equal(replay.error, undefined);
         assert.deepEqual(replay.hashes, final, 'replay vs final live');
+    });
+
+    // a lift the page never hears of, as when the window goes away
+    await test('a pen whose lift is never heard of keeps nothing from being drawn', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        const r = await page.evaluate(async () => {
+            const target = document.elementFromPoint(500, 400);
+            const send = (type, id, kind, x, y, buttons) =>
+                (type === 'pointerdown' ? target : document.documentElement).dispatchEvent(
+                    new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: id, pointerType: kind, isPrimary: true, clientX: x, clientY: y, pageX: x, pageY: y, button: type === 'pointermove' ? -1 : 0, buttons, pressure: buttons ? 0.5 : 0 }),
+                );
+            const away = () => window.dispatchEvent(new Event('blur'));
+            const draw = async (id, kind, x, y, { up = true, blurAt = -1 } = {}) => {
+                send('pointerdown', id, kind, x, y, 1);
+                for (let k = 1; k <= 20; k++) {
+                    await sleep(16);
+                    if (k === blurAt) away();
+                    send('pointermove', id, kind, x + k * 3, y + k * 5, 1);
+                }
+                if (up) send('pointerup', id, kind, x + 60, y + 100, 0);
+                await sleep(400); // (a touch may still become a tap or a pinch)
+            };
+            const history = () => klecks.embed.klApp.getKlHistory().getEntries().length;
+            const out = {};
+            // the window goes away while the pen draws on: one stroke, all of it
+            const blank = history();
+            await draw(20, 'pen', 450, 200);
+            const whole = liveHashes().join();
+            api.undo();
+            await sleep(50);
+            await draw(21, 'pen', 450, 200, { blurAt: 8 });
+            out.drawsOn = liveHashes().join() === whole && history() === blank + 1;
+
+            // its lift is lost with the window: a finger draws again, and pinches
+            let from = history();
+            await draw(22, 'pen', 550, 200, { up: false });
+            away();
+            await draw(23, 'touch', 650, 200);
+            out.fingerDraws = history() - from;
+            const view = JSON.stringify(klecks.embed.klApp.easel.targetTransform);
+            await draw(24, 'pen', 750, 200, { up: false });
+            away();
+            send('pointerdown', 25, 'touch', 500, 400, 1);
+            send('pointerdown', 26, 'touch', 600, 400, 1);
+            for (let k = 1; k <= 10; k++) { await sleep(16); send('pointermove', 26, 'touch', 600 + k * 5, 400, 1); }
+            send('pointerup', 25, 'touch', 500, 400, 0);
+            send('pointerup', 26, 'touch', 650, 400, 0);
+            await sleep(400);
+            out.pinches = JSON.stringify(klecks.embed.klApp.easel.targetTransform) !== view;
+
+            // lost without a word: the next pen draws
+            from = history();
+            await draw(27, 'pen', 450, 350, { up: false });
+            await draw(28, 'pen', 550, 350);
+            out.nextPenDraws = history() - from;
+
+            // fingers whose lifts are lost, more than are heard at once: the next one draws,
+            // and what one drew just before the window went away stays
+            from = history();
+            for (const id of [30, 31, 32]) { await draw(id, 'touch', 450 + (id - 30) * 100, 450, { up: false }); away(); }
+            await draw(33, 'touch', 750, 450);
+            out.fingersLost = history() - from;
+            return out;
+        });
+        assert.deepEqual(r, { drawsOn: true, fingerDraws: 2, pinches: true, nextPenDraws: 2, fingersLost: 4 });
+        await context.close();
     });
 
     await test('klecks-tiles-1 fixtures open as drawn and save on as tiles-2', async () => {

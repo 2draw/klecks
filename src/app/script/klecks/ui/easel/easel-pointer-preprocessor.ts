@@ -30,6 +30,10 @@ export type TEaselPointerPreprocessor = {
  * The pen comes first. When it lands, the touches on the screen are the hand that holds it: they
  * are let go (a pinch or stroke of theirs ends there) and not heard from again until they lift.
  * So are touches that land while the pen is down.
+ *
+ * A lift may never be heard of, when the window goes away (onAway). The touches there are, are let
+ * go then. The pen may still be drawing: it is let go once a touch lands before it is heard again,
+ * or a pen does.
  */
 export class EaselPointerPreprocessor {
     private readonly pointerEventChain: EventChain;
@@ -42,13 +46,31 @@ export class EaselPointerPreprocessor {
     private readonly onChainOut: (e: TPointerEvent) => void;
     private readonly getChangeCount: (() => number) | undefined;
     private readonly onTakeBack: (() => void) | undefined;
-    private penId: number | undefined; // the pen that is down
+    private pen: TPointerEvent | undefined; // the pen that is down: its last event
+    private isPenInDoubt: boolean = false; // the window went away since: its lift may never be heard of
     private readonly touches = new Set<number>(); // down, and heard
     private readonly ignoredTouches = new Set<number>(); // down, not heard until they lift
     // the touch the tool has now
     private toolTouch: { event: TPointerEvent; downMs: number; changeCount: number } | undefined;
 
-    private letGoOfTouches(): void {
+    private letGoOfPen(): void {
+        const event = this.pen;
+        this.pen = undefined;
+        this.isPenInDoubt = false;
+        if (event) {
+            this.pointerEventChain.chainIn({
+                ...event,
+                type: 'pointerup',
+                button: undefined,
+                pressure: undefined,
+                coalescedArr: undefined,
+                dX: 0,
+                dY: 0,
+            });
+        }
+    }
+
+    private letGoOfTouches(doTakeBack: boolean): void {
         this.touches.forEach((id) => this.ignoredTouches.add(id));
         this.touches.clear();
         // (they come before the tool's: no tap, no queued event may follow)
@@ -74,6 +96,7 @@ export class EaselPointerPreprocessor {
             dY: 0,
         });
         if (
+            doTakeBack &&
             performance.now() - touch.downMs < HAND_STROKE_MS &&
             this.getChangeCount?.() !== touch.changeCount
         ) {
@@ -85,13 +108,13 @@ export class EaselPointerPreprocessor {
     private filter(e: TPointerEvent): boolean {
         if (e.pointerType === 'pen') {
             if (e.type === 'pointerdown') {
-                this.penId = e.pointerId;
+                this.letGoOfPen(); // (its lift was never heard of)
                 if (this.touches.size > 0) {
-                    this.letGoOfTouches();
+                    this.letGoOfTouches(true);
                 }
-            } else if (e.type === 'pointerup' || !e.button) {
-                this.penId = undefined;
             }
+            this.pen = e.type === 'pointerup' || !e.button ? undefined : e;
+            this.isPenInDoubt = false;
             return true;
         }
         if (e.pointerType !== 'touch') {
@@ -99,7 +122,10 @@ export class EaselPointerPreprocessor {
         }
         if (e.type === 'pointerdown') {
             this.ignoredTouches.delete(e.pointerId); // (a release never heard of)
-            if (this.penId !== undefined || this.touches.size >= MAX_TOUCHES) {
+            if (this.isPenInDoubt) {
+                this.letGoOfPen();
+            }
+            if (this.pen || this.touches.size >= MAX_TOUCHES) {
                 this.ignoredTouches.add(e.pointerId);
                 return false;
             }
@@ -173,6 +199,14 @@ export class EaselPointerPreprocessor {
     chainIn(e: TPointerEvent): void {
         if (this.filter(e)) {
             this.pointerEventChain.chainIn(e);
+        }
+    }
+
+    /** The window lost the focus, or is hidden: what lifts now may never be heard of. */
+    onAway(): void {
+        this.isPenInDoubt = !!this.pen;
+        if (this.touches.size > 0) {
+            this.letGoOfTouches(false);
         }
     }
 
