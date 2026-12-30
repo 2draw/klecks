@@ -161,8 +161,10 @@ on retina); transforms, overlays and the pointer stay in CSS pixels.
 `embed/embed-draft.ts`. tiles-1 (still read, forever) plus, under `'klr'`, `TTail.klr` (v 2): the
 HEAD (base64), the sealed chunks as pieces of their own (one each, an OPS chunk with its TILES
 chunk if any; append-only, carried forward by compaction), and the clock, seed and id counters.
-Saves are checkpoints: every `CHECKPOINT_MS` (5 s) or `CHECKPOINT_CHANGES` (50 picture changes),
-whichever comes first, and on flush. One waits for a quiet gap (500 ms without input, not drawing),
+Saves are checkpoints: once the pen has rested for `REST_MS` (1 s) with something unsaved (until the
+recording has `REST_KLR_PIECES`, 8000, those the draft was opened with included), or, drawing
+on, every `CHECKPOINT_MS` (5 s) or `CHECKPOINT_CHANGES` (50 picture changes), whichever comes first,
+and on flush. One that is due waits for a quiet gap (500 ms without input, not drawing),
 but not past `CAP_MS` (1.3 s): then it goes on between two strokes, however short the gap, and a
 stroke that begins meanwhile only makes it wait for that stroke's end (it was dropped before, every
 30 s at most, so drawing on with short pauses saved nothing). It holds the picture as it was when it

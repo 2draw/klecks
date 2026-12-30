@@ -3,6 +3,7 @@
 // (`node scripts/build-2draw.mjs` first, or pass --build).
 //
 //   node scripts/test-klr-draft.mjs [--build] [--measure] [chromium|webkit ...]
+//   (ONLY=<regex>: the tests whose name matches)
 //
 // 1. Draw; a checkpoint comes by itself after CHECKPOINT_CHANGES changes and seals the
 //    recording (the draft holds no open chunk); reload right after a checkpoint and between two:
@@ -81,6 +82,7 @@ async function reload(page) {
 }
 
 async function test(name, fn) {
+    if (process.env.ONLY && !new RegExp(process.env.ONLY).test(name)) return;
     process.stdout.write(`  ${name} ... `);
     try {
         const note = await fn();
@@ -285,6 +287,77 @@ for (const name of browsers) {
         assert.deepEqual({ fresh: r.hashesFresh, cached: r.hashes }, { fresh: restored, cached: restored }, 'the recording is of the same moment as the picture');
         await context.close();
         return `after ${n[0]} and ${n[1]} strokes, ${st.info.checkpoints} saves`;
+    });
+
+    await test('a rest of about a second saves at once, not 5 s after the last save', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        const took = [], pieces = [];
+        for (let i = 0; i < 4; i++) {
+            // three strokes with short pauses (no rest in them), then the pen away
+            const before = await page.evaluate(() => draftState.saves);
+            await drawOn(page, Infinity, 3, 200);
+            const from = Date.now();
+            assert.equal(await page.evaluate(() => draftState.saves), before, 'saved with no rest and nothing due');
+            await page.waitForFunction(() => draftState.changes > 0 && !klecks.embed.draft.saving && klecks.embed.draft.changeSeq === klecks.embed.draft.savedSeq, null, { timeout: 20000, polling: 20 });
+            took.push(Date.now() - from);
+            pieces.push(await page.evaluate(() => klecks.getDraftInfo().klrPieces));
+            assert.equal(await page.evaluate(() => draftState.saves), before + 1, 'one save a rest');
+        }
+        assert.ok(Math.max(...took) < 3000, `saved ${took.join(', ')} ms after the last stroke`);
+        // at rest, nothing new: no more saves
+        const { saves } = await state(page);
+        await sleep(2500);
+        assert.equal((await state(page)).saves, saves, 'saved again with nothing drawn');
+        const live = await hashes(page);
+        await page.close({ runBeforeUnload: false });
+        const again = await open(context, '?draft');
+        assert.deepEqual(await hashes(again), live, 'the copy has the last stroke');
+        await context.close();
+        return `${took.join(', ')} ms after the last stroke, ${pieces.join(', ')} pieces`;
+    });
+
+    await test('a recording of 8000 pieces, those the draft came with included: no more saves at a rest', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        let page = await open(context, '?idle');
+        await page.evaluate(() => clearDraft());
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        // the stroke number `n` since the page opened is saved
+        const saved = (n) => page.waitForFunction((n) => klecks.embed.draft.savedSeq === n, n, { timeout: 20000, polling: 20 });
+        await drawOn(page, Infinity, 1, 0);
+        await saved(1);
+        // the same draft, one piece short of the limit (its one chunk, listed 7999 times)
+        const draft = await page.evaluate(() => exportDraft());
+        const tail = JSON.parse(Buffer.from(draft.tail, 'base64').toString());
+        assert.equal(tail.klr.pieces.length, 1);
+        tail.klr.pieces = Array(7999).fill(tail.klr.pieces[0]);
+        await page.close({ runBeforeUnload: false });
+        page = await open(context, '?idle');
+        await page.evaluate((d) => importDraft(d), { ...draft, tail: Buffer.from(JSON.stringify(tail)).toString('base64') });
+        await page.goto(base + '?draft');
+        await page.evaluate(() => window.ready);
+        await sleep(300);
+        const took = [], pieces = [];
+        for (let i = 0; i < 3; i++) {
+            await drawOn(page, Infinity, 1, 0);
+            const from = Date.now();
+            await saved(i + 1);
+            took.push(Date.now() - from);
+            pieces.push(await page.evaluate(() => klecks.getDraftInfo().klrPieces));
+        }
+        assert.deepEqual(pieces, [8000, 8001, 8002]);
+        const note = `${took.join(', ')} ms after the last stroke`;
+        assert.ok(took[0] < 3000, `under the limit, a rest saves: ${note}`);
+        assert.ok(took[1] > 3000 && took[2] > 3000, `from the limit on, 5 s after the last save: ${note}`);
+        assert.ok(Math.max(...took) < 8000, note);
+        await context.close();
+        return note;
     });
 
     // the page goes away (its timers never run again) while a save is under way

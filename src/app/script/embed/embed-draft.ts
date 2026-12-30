@@ -44,12 +44,14 @@ import {
  * Format 'klecks-tiles-2' (written since the .klr recording; tiles-1 is still read, forever):
  * tiles-1 plus, with recording: 'klr' (klr/klr-recorder.ts), TTail.klr: the recording's HEAD and
  * its sealed chunks as pieces of their own (one each, an OPS chunk with its TILES chunk if any).
- * Saves are checkpoints: in a quiet gap, every CHECKPOINT_MS or CHECKPOINT_CHANGES picture
- * changes, whichever comes first, and on flush. Every checkpoint seals the recording's open
- * chunk, so a draft holds no open chunk. The tiles and the recording in a save are taken at the
- * same moment, so a restored draft and its recording agree: the picture opens from the tiles
- * (never by replay) with a fresh undo history, and the recording goes on with a chunk that
- * starts on a restore (its header holds the restored picture's hashes).
+ * Saves are checkpoints: once the pen has rested for REST_MS (not in a recording of
+ * REST_KLR_PIECES), or, drawing on, in a quiet gap
+ * every CHECKPOINT_MS or CHECKPOINT_CHANGES picture changes, whichever comes first, and on
+ * flush. Every checkpoint seals the recording's open chunk, so a draft holds no open chunk. The
+ * tiles and the recording in a save are taken at the same moment, so a restored draft and its
+ * recording agree: the picture opens from the tiles (never by replay) with a fresh undo history,
+ * and the recording goes on with a chunk that starts on a restore (its header holds the restored
+ * picture's hashes).
  * A tiles-1 draft's video pieces are dropped under recording: 'klr' (no timelapse).
  */
 
@@ -84,6 +86,10 @@ export const TILES_FORMAT = 'klecks-tiles-2';
 const TILES_FORMATS_READ = ['klecks-tiles-1', 'klecks-tiles-2'];
 const TILES_HEAD = 'klecks draft: tiles, klecks-tiles-2\n';
 // checkpoints: whichever comes first, once the pen allows (penUp)
+const REST_MS = 1000; // no input and no change for this long
+// a recording of this many pieces (a save adds one, and none ever goes) is saved at a rest no
+// more, only by the two below: an embedder's storage may take only so many
+const REST_KLR_PIECES = 8000;
 export const CHECKPOINT_MS = 5000;
 export const CHECKPOINT_CHANGES = 50; // picture changes (strokes, fills, ...) since the last one
 const ENC_RAW = 0;
@@ -386,6 +392,7 @@ export class EmbedDraft {
     private klrPieces: number[] = []; // pieces holding the sealed chunks saved so far
     private lastCheckpointMs = performance.now(); // when the last save took the picture
     private changedMs = 0; // when the oldest change not saved yet was made
+    private lastChangeMs = 0; // when the newest one was
     private busyMs = 0; // main-thread time of the save running
     private busyFrom = 0;
     private readonly info: TDraftInfo = {
@@ -449,6 +456,7 @@ export class EmbedDraft {
         if (this.changeSeq === this.savedSeq) {
             this.changedMs = performance.now();
         }
+        this.lastChangeMs = performance.now();
         this.changeSeq++;
         this.store.changed();
         if (this.changeSeq - this.savedSeq >= CHECKPOINT_CHANGES && this.timeout !== undefined) {
@@ -465,6 +473,24 @@ export class EmbedDraft {
             return this.changedMs;
         }
         return Math.max(this.changedMs, this.lastCheckpointMs + CHECKPOINT_MS);
+    }
+
+    // ms until the artist has rested for REST_MS, should nothing more come (0 or less: rested)
+    private getRestMs(): number {
+        if (this.klApp.isDrawing() && !this.input.isHandOnly()) {
+            return REST_MS;
+        }
+        return Math.max(
+            this.input.waitMs(REST_MS),
+            this.lastChangeMs + REST_MS - performance.now(),
+        );
+    }
+
+    // ms until a save should start, as far as can be told now
+    private getWaitMs(): number {
+        const dueMs = this.getDueMs() - performance.now();
+        // (klrPieces: those the draft was opened with, too)
+        return this.klrPieces.length < REST_KLR_PIECES ? Math.min(dueMs, this.getRestMs()) : dueMs;
     }
 
     // awaits p without counting the wait as the save's main-thread time
@@ -492,9 +518,13 @@ export class EmbedDraft {
         this.timeout = setTimeout(
             () => {
                 this.timeout = undefined;
-                void this.startSave();
+                if (this.getWaitMs() > 0) {
+                    this.schedule(); // drawn on since, and not due yet
+                } else {
+                    void this.startSave();
+                }
             },
-            Math.max(0, this.getDueMs() - performance.now()),
+            Math.max(0, this.getWaitMs()),
         );
     }
 
@@ -533,7 +563,8 @@ export class EmbedDraft {
     private async save(): Promise<void> {
         this.busyMs = 0;
         this.busyFrom = performance.now();
-        const dueMs = this.getDueMs();
+        // (begun because the pen rested: due from now)
+        const dueMs = Math.min(this.getDueMs(), performance.now());
         await this.w(this.penUp(dueMs));
         // the recording's seal hashes the changed layer tiles: read them back a few at a time
         // first, giving way to input
@@ -739,7 +770,7 @@ export class EmbedDraft {
             this.info.klrPieces = klrPieces.length;
         } catch (e) {
             this.failedSeq = seq;
-            this.lastCheckpointMs = takenMs; // (tried again after the next change, no sooner than any save)
+            this.lastCheckpointMs = takenMs; // (tried again after the next change, like any save)
             console.error('Draft save failed', e);
         }
     }
