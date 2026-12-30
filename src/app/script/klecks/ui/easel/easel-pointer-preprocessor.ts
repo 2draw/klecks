@@ -48,6 +48,8 @@ export class EaselPointerPreprocessor {
     private readonly onTakeBack: (() => void) | undefined;
     private pen: TPointerEvent | undefined; // the pen that is down: its last event
     private isPenInDoubt: boolean = false; // the window went away since: its lift may never be heard of
+    // let go for a touch: not heard until it lifts, hovers, or lands again
+    private ignoredPenId: number | undefined;
     private readonly touches = new Set<number>(); // down, and heard
     private readonly ignoredTouches = new Set<number>(); // down, not heard until they lift
     // the touch the tool has now
@@ -107,6 +109,15 @@ export class EaselPointerPreprocessor {
     // false: not to be heard
     private filter(e: TPointerEvent): boolean {
         if (e.pointerType === 'pen') {
+            if (this.ignoredPenId === e.pointerId) {
+                if (e.type === 'pointermove' && e.button) {
+                    return false; // (it was there after all: its stroke has ended)
+                }
+                this.ignoredPenId = undefined;
+                if (e.type === 'pointerup') {
+                    return false;
+                }
+            }
             if (e.type === 'pointerdown') {
                 this.letGoOfPen(); // (its lift was never heard of)
                 if (this.touches.size > 0) {
@@ -123,6 +134,7 @@ export class EaselPointerPreprocessor {
         if (e.type === 'pointerdown') {
             this.ignoredTouches.delete(e.pointerId); // (a release never heard of)
             if (this.isPenInDoubt) {
+                this.ignoredPenId = this.pen?.pointerId;
                 this.letGoOfPen();
             }
             if (this.pen || this.touches.size >= MAX_TOUCHES) {

@@ -719,6 +719,20 @@ for (const name of browsers) {
             await sleep(400);
             out.pinches = JSON.stringify(klecks.embed.klApp.easel.targetTransform) !== view;
 
+            // it was there after all, held still: its stroke has ended, and it draws again once lifted
+            from = history();
+            await draw(29, 'pen', 450, 200, { up: false });
+            away();
+            await draw(34, 'touch', 850, 200);
+            const ended = liveHashes().join();
+            for (let k = 1; k <= 10; k++) { await sleep(16); send('pointermove', 29, 'pen', 510 + k * 5, 300, 1); }
+            send('pointerup', 29, 'pen', 560, 300, 0);
+            await sleep(50);
+            out.heldStill = history() - from;
+            out.nothingMore = liveHashes().join() === ended;
+            await draw(29, 'pen', 450, 250);
+            out.drawsAgain = history() - from;
+
             // lost without a word: the next pen draws
             from = history();
             await draw(27, 'pen', 450, 350, { up: false });
@@ -733,7 +747,7 @@ for (const name of browsers) {
             out.fingersLost = history() - from;
             return out;
         });
-        assert.deepEqual(r, { drawsOn: true, fingerDraws: 2, pinches: true, nextPenDraws: 2, fingersLost: 4 });
+        assert.deepEqual(r, { drawsOn: true, fingerDraws: 2, pinches: true, heldStill: 2, nothingMore: true, drawsAgain: 3, nextPenDraws: 2, fingersLost: 4 });
         await context.close();
     });
 
