@@ -343,6 +343,13 @@ function bestOffset(vals: number[], L: number, step: number): [number, number] {
   for (let k = 0; k < OFFQ; k++) { const f = onLattice(vals, L, v0 - 0.5 + k / OFFQ, step); if (f > best) { best = f; ob = k; } }
   return [best, ob];
 }
+/** How far apart the values are at most. (A loop: Math.max(...vals) takes an
+ * argument for each sample, and a long stroke's outgrow the stack.) */
+function extent(vals: number[]): number {
+  let lo = Infinity, hi = -Infinity;
+  for (const v of vals) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  return hi - lo;
+}
 /** The lattice a stroke's points lie on, or null. xs/ys: the points in
  * 1/U px; s: the view scale in force; dpr: the device's pixel ratio;
  * prevL: the last stroke's step (0: none), tried first. An encoder's
@@ -364,7 +371,7 @@ export function fitLattice(xs: number[], ys: number[], s: number, dpr: number, p
       // the view scale may be rounded (Pocket's to 1e-4), so the step is
       // searched around it: coarsely, then finely around the best, finely
       // enough to stay on the grid across the stroke
-      const span = Math.max(1, (Math.max(...xs) - Math.min(...xs) + Math.max(...ys) - Math.min(...ys)) / L0);
+      const span = Math.max(1, (extent(xs) + extent(ys)) / L0);
       const range = L0 * Math.max(1e-4, 6e-5 / s), fine = Math.min(range, 0.02 / span);
       let c = { f: -1, L: L0 };
       const K = Math.min(24, Math.ceil(range / fine));

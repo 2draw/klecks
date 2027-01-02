@@ -10,8 +10,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import * as P from '../src/app/script/klr/pen-coder.ts';
 
-// copied from 2draw.net b596783a
-const PEN_CODER_SHA256 = 'e2e5f3193549f029538e4f31547459019530f863d7278e5e5a91a13b4f7365cd';
+// copied from 2draw.net 10f8ec85
+const PEN_CODER_SHA256 = '49d581f397c232290bcdbd0260b7605fc3f2a9f17a35c1fdaf7d1107070ada4b';
 const VECTORS_SHA256 = 'ab02e4bae1f93f58ed151535b13a2ff703acc34d490320309517f1292b79457b';
 
 const file = (name) => readFileSync(new URL('../src/app/script/klr/' + name, import.meta.url));
@@ -53,4 +53,22 @@ test('stroke vectors, both ways', () => {
         const dec = new P.PenStrokeDecoder(P.newSource(c.coder, t.list, b, 0, b.length), ch, c.flags);
         for (const S of c.strokes) assert.deepEqual(dec.stroke(S[0][0]), S, c.name);
     }
+});
+
+test('a stroke of 200,000 samples on the pointer grid, both ways', () => {
+    const table = P.channelTable([['OP', 4], ...P.penChannelSpec(['P'])]);
+    const channels = P.penStrokeChannels(table.ch, ['P']);
+    const samples = Array.from({ length: 200000 }, (_, i) => [
+        i * 4,
+        16 * Math.round(1200 + 1100 * Math.sin(i / 190)),
+        16 * Math.round(900 + 800 * Math.sin(i / 131)),
+        100 + (i % 9),
+    ]);
+    const sink = P.newSink(P.CODER_RANGE, table.list);
+    new P.PenStrokeEncoder(sink, channels, P.PEN_FLAGS).stroke(samples, { scale: 1, dpr: 2, U: 32, key: 'pen' });
+    const b = sink.finish();
+    const src = P.newSource(P.CODER_RANGE, table.list, b, 0, b.length);
+    const back = new P.PenStrokeDecoder(src, channels, P.PEN_FLAGS).stroke(0);
+    assert.equal(back.length, samples.length);
+    assert.ok(JSON.stringify(back) === JSON.stringify(samples));
 });
